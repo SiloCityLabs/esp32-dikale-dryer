@@ -11,9 +11,17 @@ permissions:
 
 jobs:
   validate-and-compile:
-    name: ESPHome Stable - Dikale Dryer (ESP32-C3)
+    name: ESPHome Stable - Dikale Dryer (${{ matrix.board }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: ESP32-C3
+            config: config.yaml
+          - board: ESP32-C6
+            config: config-c6.yaml
 
     steps:
       - name: Checkout repository
@@ -32,7 +40,7 @@ jobs:
             -v "$PWD:/config" \
             -w /config \
             ghcr.io/esphome/esphome:stable \
-            config config.yaml
+            config ${{ matrix.config }}
 
       - name: Compile firmware
         run: |
@@ -40,4 +48,4 @@ jobs:
             -v "$PWD:/config" \
             -w /config \
             ghcr.io/esphome/esphome:stable \
-            compile config.yaml
+            compile ${{ matrix.config }}

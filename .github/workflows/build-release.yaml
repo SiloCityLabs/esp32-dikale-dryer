@@ -7,6 +7,9 @@ on:
   pull_request:
   workflow_dispatch: # Allows manual triggering for releases
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -17,11 +20,14 @@ jobs:
       - name: Set up Python and dependencies
         run: make setup
 
-      - name: Build firmware
+      - name: Build C3 firmware
         run: make build
 
+      - name: Build C6 firmware
+        run: make build-c6
+
       - name: Create output directory and move firmware
-        run: mkdir -p firmwares && mv firmware.bin firmwares/
+        run: mkdir -p firmwares && mv firmware.bin firmware-c6.bin firmwares/
 
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
@@ -34,6 +40,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' # Only run manually
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -44,13 +52,17 @@ jobs:
           name: firmware-binaries
           path: firmwares/
 
-      - name: Extract version from config.yaml
+      - name: Extract version from configs
         id: get_version
         run: |
-          VERSION=$(grep -oP '(?<=version: ")[0-9]+\.[0-9]+\.[0-9]+' config.yaml)
-          echo "Firmware version: $VERSION"
-          echo "version=$VERSION" >> $GITHUB_ENV
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          VERSION=$(grep -oP '^\s+version: "\K[0-9]+\.[0-9]+\.[0-9]+' config.yaml)
+          VERSION_C6=$(grep -oP '^\s+version: "\K[0-9]+\.[0-9]+\.[0-9]+' config-c6.yaml)
+          echo "Firmware version: C3 $VERSION, C6 $VERSION_C6"
+          if [ "$VERSION" != "$VERSION_C6" ]; then
+            echo "::error::config.yaml and config-c6.yaml versions do not match"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Verify downloaded files
         run: ls -lh firmwares/
@@ -60,6 +72,6 @@ jobs:
         with:
           files: firmwares/*
           tag_name: v${{ steps.get_version.outputs.version }}
-          release_name: Firmware v${{ steps.get_version.outputs.version }}
+          name: Firmware v${{ steps.get_version.outputs.version }}
           draft: true
           prerelease: false

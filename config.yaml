@@ -14,12 +14,13 @@ esphome:
   name: "${name}"
   friendly_name: "${friendly_name}"
   name_add_mac_suffix: true
+  min_version: 2026.9.0 # select current_option()
 
   # This will allow for (future) project identification,
   # configuration and updates.
   project:
     name: silocitylabs.esp32-dikale-dryer
-    version: "1.3.0"
+    version: "1.4.0"
 
 esp32:
   board: seeed_xiao_esp32c3
@@ -32,6 +33,7 @@ logger:
 
 # API is a requirement of the dashboard import.
 api:
+  reboot_timeout: 0s # Keep drying when Home Assistant is offline
 
 # OTA is required for Over-the-Air updating
 ota:
@@ -44,6 +46,7 @@ dashboard_import:
   import_full_config: true
 
 wifi:
+  reboot_timeout: 0s # Keep drying when WiFi is offline
   ap:
 
 # In combination with the `ap` this allows the user
@@ -146,7 +149,21 @@ select:
     restore_value: no
     initial_option: "Idle"
     set_action:
+      - lambda: 'id(dryer_mode_select).publish_state(x.c_str());'
       - script.execute: handle_mode_change
+
+  # Sensor used for the display and heater control
+  - platform: template
+    name: "Temperature Source"
+    id: temp_source
+    icon: mdi:thermometer
+    entity_category: config
+    options: ["NTC", "AHT"]
+    initial_option: "AHT"
+    restore_value: true
+    optimistic: true
+    on_value:
+      - component.update: active_temp
 
 button:
   - platform: restart
@@ -160,11 +177,46 @@ sensor:
     temperature:
       id: temp_sensor
       name: "Temperature"
+      filters:
+        - timeout: 30s # Unknown if the sensor stops responding, turns the heater off
     humidity:
       id: humidity_sensor
       name: "Humidity"
     address: 0x38
     update_interval: 5s
+
+  # OEM 10k NTC, 50kOhm series resistor, NTC to ground
+  - platform: adc
+    pin: GPIO4 # D2
+    id: ntc_voltage
+    attenuation: 12db
+    samples: 16
+    update_interval: 5s
+
+  - platform: resistance
+    id: ntc_resistance
+    sensor: ntc_voltage
+    configuration: DOWNSTREAM
+    resistor: 50kOhm
+
+  - platform: ntc
+    id: ntc_temp
+    sensor: ntc_resistance
+    name: "NTC Temperature"
+    calibration:
+      - 39kOhm -> 0°C
+      - 9.53kOhm -> 25.3°C
+      - 3.8kOhm -> 50°C
+    filters:
+      # An unplugged or broken probe reads far too cold, treat it as no reading so the heater stays off
+      - lambda: 'return (x < -10.0 || x > 120.0) ? NAN : x;'
+
+  # Temperature from the selected source
+  - platform: template
+    id: active_temp
+    internal: true
+    update_interval: 1s
+    lambda: 'return id(temp_source).current_option() == "AHT" ? id(temp_sensor).state : id(ntc_temp).state;'
     
   - platform: wifi_signal
     id: esp_wifi_signal
@@ -179,7 +231,7 @@ display:
     update_interval: never  # Prevent automatic updates, we'll control it manually
     lambda: |-
       float hours_left = id(target_time).state / 60.0;
-      it.printf(0, 0, id(myfont), "T %.1f°C, H %.1f%%", id(temp_sensor).state, id(humidity_sensor).state);
+      it.printf(0, 0, id(myfont), "T %.1f°C, H %.1f%%", id(active_temp).state, id(humidity_sensor).state);
       if (id(target_selector) == 0) {
         it.printf(0, 16, id(myfont), "%s, %.1f hrs", id(dryer_mode_select).current_option().c_str(), hours_left);
       } else if (id(blink_state)) {
@@ -320,6 +372,11 @@ script:
             id(target_selector) = 0;
           }
 
+          // Keep targets within their limits and send them to Home Assistant
+          for (auto *target : {id(target_temp), id(target_time), id(target_humidity)}) {
+            target->publish_state(clamp(target->state, target->traits.get_min_value(), target->traits.get_max_value()));
+          }
+
 interval:
   # This section keeps track of the runtime of the dryer
   - interval: 60s
@@ -328,7 +385,7 @@ interval:
           condition:
             lambda: 'return id(target_time).state > 0;'
           then:
-            - lambda: 'id(target_time).state -= 1;'
+            - lambda: 'id(target_time).publish_state(id(target_time).state - 1);'
       - lambda: 'id(target_selector) = 0;' # Return to display mode
 
   # Manages heat and fan
@@ -338,15 +395,21 @@ interval:
           condition:
             lambda: 'return id(dryer_mode_select).current_option() != "Idle" && id(target_time).state > 0;'
           then:
+            # No valid temperature, never heat
             - if:
                 condition:
-                  lambda: 'return id(temp_sensor).state < id(target_temp).state - id(temp_tolerance).state;'
+                  lambda: 'return std::isnan(id(active_temp).state);'
+                then:
+                  - switch.turn_off: heater_switch
+            - if:
+                condition:
+                  lambda: 'return id(active_temp).state < id(target_temp).state - id(temp_tolerance).state;'
                 then:
                   - switch.turn_on: heater_switch
                   - switch.turn_on: fan_switch
             - if:
                 condition:
-                  lambda: 'return id(temp_sensor).state > id(target_temp).state + id(temp_tolerance).state;'
+                  lambda: 'return id(active_temp).state > id(target_temp).state + id(temp_tolerance).state;'
                 then:
                   - switch.turn_off: heater_switch
                   - switch.turn_off: fan_switch
@@ -376,12 +439,18 @@ interval:
   - interval: 5s
     then:
       - lambda: |-
-          ESP_LOGI("DEBUG", "Target Selector: %d | Temp: %.1f°C | Time: %.1f hrs | Humidity: %.1f%% | Blink: %s",
+          ESP_LOGI("DEBUG", "Target Selector: %d | Temp: %.1f°C | Time: %.1f hrs | Humidity: %.1f%% | Blink: %s | NTC: %.3fV %.1f°C | AHT: %.1f°C | Source: %s %.1f°C | Heater: %s",
             id(target_selector),
             id(target_temp).state,
             id(target_time).state / 60.0,
             id(target_humidity).state,
-            id(blink_state) ? "ON" : "OFF"
+            id(blink_state) ? "ON" : "OFF",
+            id(ntc_voltage).state,
+            id(ntc_temp).state,
+            id(temp_sensor).state,
+            id(temp_source).current_option().c_str(),
+            id(active_temp).state,
+            id(heater_switch).state ? "ON" : "OFF"
           );
 
   # Normal display update interval when in default mode (every 2 seconds)
